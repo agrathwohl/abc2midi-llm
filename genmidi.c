@@ -1516,8 +1516,11 @@ char data[2];
    the following two control commands. 
    control 101 0  
    control 100 0 */
-data[0] = 101; /* RPN command */
-data[1] = 0;   /* type of command */
+data[0] = 101; /* RPN MSB = 0 (Pitch Bend Sensitivity) */
+data[1] = 0;
+write_event(control_change, channel, data, 2);
+data[0] = 100; /* RPN LSB = 0 (Pitch Bend Sensitivity) */
+data[1] = 0;
 write_event(control_change, channel, data, 2);
 data[0] = 6; /* contains most significant byte */
 data[1] = semis;
@@ -1821,7 +1824,11 @@ int n;
   {
     int final_bend = bentpitch[n];
     if (spectral_tilt != 0.0 && channel != 9) {
-      final_bend += (int)((vel / 127.0) * spectral_tilt * 8191.0);
+      /* bentpitch[n] == 0 is this codebase's "no bend" sentinel; treat tilt
+       * as a delta from pitch-wheel center (8192) when there is no prior bend. */
+      int base = (final_bend == 0) ? 8192 : final_bend;
+      int offset = (int)((vel / 127.0) * spectral_tilt * 8191.0);
+      final_bend = base + offset;
       if (final_bend > 16383) final_bend = 16383;
       if (final_bend < 0) final_bend = 0;
     }
@@ -2525,8 +2532,9 @@ int noteson;
       skipspace(&p);
     };
 /* don't write pitchbend in the header track [SS] 2005-04-02 */
+/* [FIX] 2026-12-27: write pending delta_time with pitch_wheel so rests and ties are not truncated */
     if (noteson) {
-       write_event(pitch_wheel, chan, data, 2);
+       write_event_with_delay(delta_time, pitch_wheel, chan, data, 2);
        tracklen = tracklen + delta_time;
        delta_time = 0L;
        } 
@@ -2591,6 +2599,9 @@ int noteson;
   else if (strcmp(command, "pneumaheartbeat") == 0) {
       skipspace(&p);
       sscanf(p, "%lf", &pneuma_heartbeat_var);
+      /* clamp to [0,1] so scale = 1 + var*sin(x) cannot go negative */
+      if (pneuma_heartbeat_var < 0.0) pneuma_heartbeat_var = 0.0;
+      if (pneuma_heartbeat_var > 1.0) pneuma_heartbeat_var = 1.0;
       done = 1;
   }
 
@@ -2863,6 +2874,10 @@ int noteson;
 
   /* [SHADOW] 2026-04-02 — parsed by apply_shadows() pre-pass */
   else if (strncmp(command, "shadow", 6) == 0) {
+      done = 1;
+  }
+
+  else if (strncmp(command, "ghosttrance", 11) == 0) {
       done = 1;
   }
 
@@ -3691,7 +3706,8 @@ int xtrack;
               double artic_scale = 1.0;
               int lookahead = j + 1;
               /* staccato: store.c splits into NOTE(half) + REST(half) */
-              if (artic_staccato > 0.0 && feature[j+1] == REST
+              if (artic_staccato > 0.0 && (j + 1) < notes
+                  && feature[j+1] == REST
                   && num[j] == num[j+1] && denom[j] == denom[j+1]) {
                 artic_scale *= artic_staccato * 2.0;
                 lookahead = j + 2;
@@ -3708,7 +3724,7 @@ int xtrack;
                 if (interval > 5) artic_scale *= artic_leap;
               }
               /* phrase-end extension: next event is rest or barline */
-              if (artic_phrase_end > 0.0
+              if (artic_phrase_end > 0.0 && lookahead < notes
                   && (feature[lookahead] == REST
                       || feature[lookahead] == SINGLE_BAR
                       || feature[lookahead] == DOUBLE_BAR)) {

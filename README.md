@@ -228,6 +228,22 @@ On real instruments, louder playing changes timbre (brighter, more harmonics). S
 
 Up to 4 CC mappings can be active simultaneously (e.g. CC74 brightness + CC71 resonance).
 
+### %%GHOSTTRANCE — Communal Pulse with Individual Departure
+
+Inspired by Anthony Braxton's Ghost Trance Music. One voice defines a primary melody played in unison by multiple followers. Each follower probabilistically departs into its own material and returns, creating a shimmering texture of near-unison with individual divergences. Combined with ENSEMBLE offsets + PNEUMA timing, followers playing the "same" melody sound like a phased ensemble, not a block.
+
+| Directive                       | Parameters                | Effect                                                                  |
+|---------------------------------|---------------------------|-------------------------------------------------------------------------|
+| `%%GHOSTTRANCE melody`          |                           | This voice defines the primary trance melody                            |
+| `%%GHOSTTRANCE follower`        |                           | This voice follows the melody (place in each follower voice)            |
+| `%%GHOSTTRANCE departprob`      | `F` (float 0.0–1.0)      | Per-bar probability of departing from unison (default 0.12)             |
+| `%%GHOSTTRANCE departmin`       | `N` (bars, default 2)    | Minimum departure duration                                              |
+| `%%GHOSTTRANCE departmax`       | `N` (bars, default 8)    | Maximum departure duration                                              |
+| `%%GHOSTTRANCE secondary`       | `N` (voice number)        | Use voice N's material for departures instead of own notes              |
+| `%%GHOSTTRANCE off`             |                           | Disable ghost trance for this voice                                     |
+
+Follower voices should contain their own notated departure material. When not departed, they play the melody voice's notes. When departed, they play their own (or the secondary voice's) notes.
+
 ### Reproducible Randomness (`-seed`)
 
 All Pneuma directives (PNEUMA, ENSEMBLE, TRANSFORM fragment) use randomness to humanize output. By default, each run produces different results. The `-seed N` flag makes randomness deterministic:

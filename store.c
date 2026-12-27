@@ -2599,6 +2599,36 @@ static void event_transform(char *s)
   if (verbose > 1) printf("event_transform: %s\n", s);
 }
 
+/* [GHOSTTRANCE] 2026-04-02 */
+static void event_ghosttrance(char *s)
+{
+  char msg[256];
+  char command[40];
+  char *p;
+
+  p = s;
+  skipspace(&p);
+  readstr(command, &p, 40);
+
+  if (strcmp(command, "melody") != 0 &&
+      strcmp(command, "follower") != 0 &&
+      strcmp(command, "departprob") != 0 &&
+      strcmp(command, "departmin") != 0 &&
+      strcmp(command, "departmax") != 0 &&
+      strcmp(command, "secondary") != 0 &&
+      strcmp(command, "off") != 0) {
+    char errmsg[100];
+    snprintf(errmsg, sizeof(errmsg),
+             "%%%%GHOSTTRANCE command \"%s\" not recognized", command);
+    event_warning(errmsg);
+  }
+
+  snprintf(msg, sizeof(msg), "ghosttrance%s%s", command, p);
+  textfeature(DYNAMIC, msg);
+
+  if (verbose > 1) printf("event_ghosttrance: %s\n", s);
+}
+
 /* [SHADOW] 2026-04-02 */
 static void event_shadow(char *s)
 {
@@ -2775,6 +2805,11 @@ void event_specific(char *package, char *s, int in_I)
 
    if (strcmp(package, "SHADOW") == 0) {
       event_shadow(s);
+      return;
+      }
+
+   if (strcmp(package, "GHOSTTRANCE") == 0) {
+      event_ghosttrance(s);
       return;
       }
 
@@ -2985,6 +3020,11 @@ char *package, *s;
 
   if (strcmp(package, "SHADOW") == 0) {
     if (verbose > 1) printf("event_specific_in_header: SHADOW %s (stored)\n", s);
+    return;
+  }
+
+  if (strcmp(package, "GHOSTTRANCE") == 0) {
+    if (verbose > 1) printf("event_specific_in_header: GHOSTTRANCE %s (stored)\n", s);
     return;
   }
 
@@ -7148,6 +7188,264 @@ static void apply_shadows()
 }
 
 
+/* [GHOSTTRANCE] 2026-04-02 */
+#define MAX_GT_FOLLOWERS 16
+#define MAX_GT_BARS 256
+static void apply_ghosttrance()
+{
+  int j, k, fi;
+  int current_voice;
+  char *s;
+  int melody_voice = -1;
+  int nfollowers;
+  int in_voice;
+  int target_start, target_end, insert_pos;
+
+  struct gt_follower {
+    int voice;
+    double depart_prob;
+    int depart_min;
+    int depart_max;
+    int secondary;
+  };
+  struct gt_follower fol[MAX_GT_FOLLOWERS];
+
+  static featuretype m_feature[MAX_TRANSFORM_NOTES];
+  static int m_pitch[MAX_TRANSFORM_NOTES];
+  static int m_num[MAX_TRANSFORM_NOTES];
+  static int m_denom[MAX_TRANSFORM_NOTES];
+  int m_count;
+  int m_bar_start[MAX_GT_BARS];
+  int m_bar_count;
+
+  static featuretype f_feature[MAX_TRANSFORM_NOTES];
+  static int f_pitch[MAX_TRANSFORM_NOTES];
+  static int f_num[MAX_TRANSFORM_NOTES];
+  static int f_denom[MAX_TRANSFORM_NOTES];
+  int f_count;
+  int f_bar_start[MAX_GT_BARS];
+  int f_bar_count;
+
+  static featuretype o_feature[MAX_TRANSFORM_NOTES];
+  static int o_pitch[MAX_TRANSFORM_NOTES];
+  static int o_num[MAX_TRANSFORM_NOTES];
+  static int o_denom[MAX_TRANSFORM_NOTES];
+  int o_count;
+
+  nfollowers = 0;
+  current_voice = -1;
+  for (j = 0; j < notes; j++) {
+    if (feature[j] == VOICE) {
+      current_voice = pitch[j];
+      continue;
+    }
+    if (feature[j] != DYNAMIC) continue;
+    s = atext[pitch[j]];
+    if (strncmp(s, "ghosttrance", 11) != 0) continue;
+    s += 11;
+
+    if (strncmp(s, "melody", 6) == 0) {
+      melody_voice = current_voice;
+    } else if (strncmp(s, "follower", 8) == 0) {
+      if (nfollowers >= MAX_GT_FOLLOWERS) continue;
+      fol[nfollowers].voice = current_voice;
+      fol[nfollowers].depart_prob = 0.12;
+      fol[nfollowers].depart_min = 2;
+      fol[nfollowers].depart_max = 8;
+      fol[nfollowers].secondary = -1;
+      nfollowers++;
+    } else if (nfollowers > 0 && fol[nfollowers-1].voice == current_voice) {
+      fi = nfollowers - 1;
+      if (strncmp(s, "departprob", 10) == 0) {
+        sscanf(s + 10, "%lf", &fol[fi].depart_prob);
+      } else if (strncmp(s, "departmin", 9) == 0) {
+        sscanf(s + 9, "%d", &fol[fi].depart_min);
+      } else if (strncmp(s, "departmax", 9) == 0) {
+        sscanf(s + 9, "%d", &fol[fi].depart_max);
+      } else if (strncmp(s, "secondary", 9) == 0) {
+        sscanf(s + 9, "%d", &fol[fi].secondary);
+      }
+    }
+  }
+
+  if (melody_voice < 0 || nfollowers == 0) return;
+
+  /* collect melody voice notes and index bars */
+  m_count = 0;
+  m_bar_count = 0;
+  m_bar_start[0] = 0;
+  in_voice = 0;
+  for (j = 0; j < notes; j++) {
+    if (feature[j] == VOICE) {
+      in_voice = (pitch[j] == melody_voice);
+      continue;
+    }
+    if (!in_voice) continue;
+    if (m_count >= MAX_TRANSFORM_NOTES) break;
+    if (feature[j] == SINGLE_BAR || feature[j] == DOUBLE_BAR) {
+      m_feature[m_count] = feature[j];
+      m_pitch[m_count] = pitch[j];
+      m_num[m_count] = num[j];
+      m_denom[m_count] = denom[j];
+      m_count++;
+      m_bar_count++;
+      if (m_bar_count < MAX_GT_BARS) m_bar_start[m_bar_count] = m_count;
+    } else if (feature[j] == NOTE || feature[j] == REST) {
+      m_feature[m_count] = feature[j];
+      m_pitch[m_count] = pitch[j];
+      m_num[m_count] = num[j];
+      m_denom[m_count] = denom[j];
+      m_count++;
+    }
+  }
+
+  if (verbose > 1) printf("apply_ghosttrance: melody=%d bars=%d followers=%d\n",
+                           melody_voice, m_bar_count, nfollowers);
+
+  /* process each follower */
+  for (fi = 0; fi < nfollowers; fi++) {
+    int departed = 0;
+    int depart_left = 0;
+    int src_voice;
+    int bar;
+
+    /* collect follower's own notes (departure material) */
+    src_voice = (fol[fi].secondary >= 0) ? fol[fi].secondary : fol[fi].voice;
+    f_count = 0;
+    f_bar_count = 0;
+    f_bar_start[0] = 0;
+    in_voice = 0;
+    for (j = 0; j < notes; j++) {
+      if (feature[j] == VOICE) {
+        in_voice = (pitch[j] == src_voice);
+        continue;
+      }
+      if (!in_voice) continue;
+      if (f_count >= MAX_TRANSFORM_NOTES) break;
+      if (feature[j] == SINGLE_BAR || feature[j] == DOUBLE_BAR) {
+        f_feature[f_count] = feature[j];
+        f_pitch[f_count] = pitch[j];
+        f_num[f_count] = num[j];
+        f_denom[f_count] = denom[j];
+        f_count++;
+        f_bar_count++;
+        if (f_bar_count < MAX_GT_BARS) f_bar_start[f_bar_count] = f_count;
+      } else if (feature[j] == NOTE || feature[j] == REST) {
+        f_feature[f_count] = feature[j];
+        f_pitch[f_count] = pitch[j];
+        f_num[f_count] = num[j];
+        f_denom[f_count] = denom[j];
+        f_count++;
+      }
+    }
+
+    /* assemble output: bar-by-bar switching between melody and departure */
+    o_count = 0;
+    departed = 0;
+    depart_left = 0;
+    for (bar = 0; bar <= m_bar_count && bar <= f_bar_count; bar++) {
+      int use_melody;
+      int src_start, src_end;
+
+      if (departed) {
+        depart_left--;
+        if (depart_left <= 0) departed = 0;
+        use_melody = 0;
+      } else {
+        if ((double)rand() / RAND_MAX < fol[fi].depart_prob) {
+          departed = 1;
+          depart_left = fol[fi].depart_min +
+            (int)((double)rand() / RAND_MAX *
+                  (fol[fi].depart_max - fol[fi].depart_min));
+          use_melody = 0;
+        } else {
+          use_melody = 1;
+        }
+      }
+
+      if (use_melody && bar < m_bar_count) {
+        src_start = m_bar_start[bar];
+        src_end = (bar + 1 < m_bar_count) ? m_bar_start[bar + 1] : m_count;
+        for (k = src_start; k < src_end && o_count < MAX_TRANSFORM_NOTES; k++) {
+          o_feature[o_count] = m_feature[k];
+          o_pitch[o_count] = m_pitch[k];
+          o_num[o_count] = m_num[k];
+          o_denom[o_count] = m_denom[k];
+          o_count++;
+        }
+      } else if (!use_melody && bar < f_bar_count) {
+        src_start = f_bar_start[bar];
+        src_end = (bar + 1 < f_bar_count) ? f_bar_start[bar + 1] : f_count;
+        for (k = src_start; k < src_end && o_count < MAX_TRANSFORM_NOTES; k++) {
+          o_feature[o_count] = f_feature[k];
+          o_pitch[o_count] = f_pitch[k];
+          o_num[o_count] = f_num[k];
+          o_denom[o_count] = f_denom[k];
+          o_count++;
+        }
+      }
+    }
+
+    if (o_count == 0) continue;
+
+    /* clear follower voice content */
+    target_start = -1;
+    target_end = -1;
+    in_voice = 0;
+    for (j = 0; j < notes; j++) {
+      if (feature[j] == VOICE) {
+        if (pitch[j] == fol[fi].voice) {
+          in_voice = 1;
+          target_start = j + 1;
+        } else if (in_voice) {
+          target_end = j;
+          break;
+        }
+      }
+    }
+    if (in_voice && target_end < 0) target_end = notes;
+    if (target_start < 0) continue;
+
+    for (j = target_end - 1; j >= target_start; j--) {
+      if (feature[j] == NOTE || feature[j] == REST ||
+          feature[j] == SINGLE_BAR || feature[j] == DOUBLE_BAR) {
+        removefeature(j);
+      }
+    }
+
+    /* find insertion point */
+    insert_pos = -1;
+    in_voice = 0;
+    for (j = 0; j < notes; j++) {
+      if (feature[j] == VOICE) {
+        if (pitch[j] == fol[fi].voice) {
+          insert_pos = j + 1;
+          in_voice = 1;
+        } else if (in_voice) {
+          insert_pos = j;
+          break;
+        }
+      }
+    }
+    if (insert_pos < 0) continue;
+
+    while (insert_pos < notes && feature[insert_pos] != VOICE &&
+           feature[insert_pos] != NOTE && feature[insert_pos] != REST &&
+           feature[insert_pos] != SINGLE_BAR &&
+           feature[insert_pos] != DOUBLE_BAR) {
+      insert_pos++;
+    }
+
+    for (j = 0; j < o_count; j++) {
+      insertfeature(o_feature[j], o_pitch[j], o_num[j], o_denom[j], insert_pos);
+      insert_pos++;
+    }
+    if (verbose > 1) printf("apply_ghosttrance: voice %d: inserted %d features\n",
+                             fol[fi].voice, o_count);
+  }
+}
+
+
 static void finishfile()
 /* end of tune has been reached - write out MIDI file */
 {
@@ -7194,6 +7492,7 @@ static void finishfile()
 
     apply_transforms(); /* [TRANSFORM] 2026-04-01 */
     apply_shadows(); /* [SHADOW] 2026-04-02 */
+    apply_ghosttrance(); /* [GHOSTTRANCE] 2026-04-02 */
 
     if (check) {
       Mf_putc = nullputc;
@@ -7358,8 +7657,25 @@ char *argv[];
   if (fragmap_enabled && fragmap_filename != NULL) {
     fragmap_file = fopen(fragmap_filename, "w");
     if (fragmap_file) {
-      fprintf(fragmap_file, "{\n  \"seed\": %u,\n  \"source\": \"%s\",\n  \"voices\": {\n",
-              global_seed, filename);
+      /* Escape filename for JSON: backslash and double-quote.
+       * Keeps valid JSON for Windows paths and quoted filenames. */
+      const char *src = filename ? filename : "";
+      char escbuf[1024];
+      size_t ei = 0;
+      while (*src && ei + 2 < sizeof(escbuf)) {
+        if (*src == '\\' || *src == '"') {
+          escbuf[ei++] = '\\';
+        }
+        escbuf[ei++] = *src++;
+      }
+      escbuf[ei] = '\0';
+      if (seed_was_set) {
+        fprintf(fragmap_file, "{\n  \"seed\": %u,\n  \"source\": \"%s\",\n  \"voices\": {\n",
+                global_seed, escbuf);
+      } else {
+        fprintf(fragmap_file, "{\n  \"seed\": null,\n  \"source\": \"%s\",\n  \"voices\": {\n",
+                escbuf);
+      }
     } else {
       fragmap_enabled = 0;
     }
