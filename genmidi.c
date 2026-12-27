@@ -128,6 +128,8 @@ int division = DIV;
 long delta_time; /* time since last MIDI event */
 long delta_time_track0; /* [SS] 2010-06-27 */
 long tracklen, tracklen1;
+long grid_tick = 1L; /* [FIX] 2026-12-27: unperturbed nominal tick grid for zero-drift micro-timing */
+int note_excess_delay = 0; /* [FIX] 2026-12-27: positive onset lag above grid+pocket for note-off compensation */
 long barloc[1024]; /* [SS] 2019-03-20 */
 
 /* output file generation */
@@ -1713,6 +1715,90 @@ int set_velocity_for_one_note ()
 
 
 /* [SS] 2011-07-04 */
+/* [FIX] 2026-12-27: zero-drift helpers for ENSEMBLE, SPATIAL, PNEUMA, BREATH, GRAVITY */
+static int has_microtiming_active()
+{
+  return (pneuma_humanize > 0 || pneuma_heartbeat_var > 0.0 ||
+          pneuma_drift_rate > 0.0 || pneuma_free || pneuma_rubato_len > 0 ||
+          ensemble_global_offset != 0 || ensemble_voice_offset != 0 ||
+          ensemble_jitter > 0 || spatial_active || breath_ticks > 0 ||
+          gravity_dur_len > 0);
+}
+
+static long get_voice_pocket_ticks()
+{
+  long pocket = (long)ensemble_global_offset + (long)ensemble_voice_offset;
+  if (spatial_active && tempo > 0) {
+    int voicenum = trackdescriptor[tracknumber].voicenum;
+    int gi, vi, my_group = -1;
+    for (gi = 0; gi < spatial_group_count && my_group < 0; gi++) {
+      for (vi = 0; vi < spatial_group_voice_count[gi]; vi++) {
+        if (spatial_group_voices[gi][vi] == voicenum) {
+          my_group = gi;
+          break;
+        }
+      }
+    }
+    if (my_group > 0) {
+      int ms = spatial_delay_ms[0][my_group];
+      if (ms > 0) {
+        pocket += (long)ms * division * 1000L / tempo;
+      }
+    }
+  }
+  return pocket;
+}
+
+static long get_bounded_phase_offset()
+{
+  double off = 0.0;
+  double max_off = (double)division / 3.0;
+
+  if (pneuma_heartbeat_var > 0.0) {
+    double cycle = 8.0 * division;
+    double phase = 2.0 * M_PI * (double)grid_tick / cycle;
+    off += pneuma_heartbeat_var * 0.15 * division * sin(phase);
+  }
+  if (pneuma_drift_rate > 0.0) {
+    /* Mean-reverting Ornstein-Uhlenbeck walk around 0 (bounded, zero cumulative drift) */
+    double max_drift = 0.10 * division;
+    pneuma_drift_accum = pneuma_drift_accum * 0.90 +
+      (ranfrac() - 0.5) * 2.0 * pneuma_drift_rate * 0.4 * division;
+    if (pneuma_drift_accum > max_drift) pneuma_drift_accum = max_drift;
+    if (pneuma_drift_accum < -max_drift) pneuma_drift_accum = -max_drift;
+    off += pneuma_drift_accum;
+  }
+  if (pneuma_free) {
+    off += (ranfrac() - 0.5) * 0.16 * division;
+  }
+  if (pneuma_rubato_len > 0 && barsize > 0) {
+    int beat_pos = 0, ri;
+    double mean_w = 0.0;
+    for (ri = 0; ri < pneuma_rubato_len; ri++) mean_w += pneuma_rubato[ri];
+    mean_w /= (double)pneuma_rubato_len;
+    if (bar_denom != 0) {
+      beat_pos = (bar_num * pneuma_rubato_len) / (bar_denom * barsize);
+    }
+    if (beat_pos >= pneuma_rubato_len) beat_pos = pneuma_rubato_len - 1;
+    if (beat_pos >= 0) {
+      off += (pneuma_rubato[beat_pos] - mean_w) * 0.20 * division;
+    }
+  }
+  if (gravity_dur_len > 0 && gravity_phrase_len > 0 && barno >= 0) {
+    int gpos = barno % gravity_phrase_len;
+    if (gpos < gravity_dur_len) {
+      int gi;
+      double mean_g = 0.0;
+      for (gi = 0; gi < gravity_dur_len; gi++) mean_g += gravity_dur_weights[gi];
+      mean_g /= (double)gravity_dur_len;
+      off += (gravity_dur_weights[gpos] - mean_g) * 0.15 * division;
+    }
+  }
+  if (off > max_off) off = max_off;
+  if (off < -max_off) off = -max_off;
+  return (long)off;
+}
+
 static void noteon(n)
 /* compute note data and call noteon_data to write MIDI note event */
 int n;
@@ -1750,57 +1836,45 @@ int n;
   else if (single_velocity_inc != 0)
      vel = apply_velocity_increment_for_one_note (vel);
 
-  /* Pneuma humanize: jitter note onset */
-  if (pneuma_humanize > 0) {
-      int jitter = (int)((ranfrac() - 0.5) * 2.0 * pneuma_humanize);
-      delta_time += jitter;
-      if (delta_time < 0) delta_time = 0;
-  }
+  /* [FIX] 2026-12-27: Zero-drift micro-timing (ENSEMBLE pocket, SPATIAL delay, PNEUMA, BREATH, GRAVITY).
+   * Positions the note relative to the exact nominal grid_tick instead of accumulating delta_time shifts.
+   * For chords, only the first note of the chord applies the group shift so chord tones stay aligned. */
+  note_excess_delay = 0;
+  if (notecount <= 1 && has_microtiming_active()) {
+    long pocket = get_voice_pocket_ticks();
+    long trans = get_bounded_phase_offset();
+    long base_tick, target_tick, actual_now, shift, excess;
 
-  /* ENSEMBLE: apply inter-voice timing offset */
-  {
-    int ens_shift = ensemble_global_offset + ensemble_voice_offset;
+    if (pneuma_humanize > 0) {
+      trans += (long)((ranfrac() - 0.5) * 2.0 * pneuma_humanize);
+    }
     if (ensemble_jitter > 0) {
-      ens_shift += (int)((ranfrac() - 0.5) * 2.0 * ensemble_jitter);
+      trans += (long)((ranfrac() - 0.5) * 2.0 * ensemble_jitter);
     }
-    if (ens_shift != 0) {
-      delta_time += ens_shift;
-      if (delta_time < 0) delta_time = 0;
-    }
-  }
-
-  /* [SPATIAL] 2026-04-01: inter-group timing offset (ms → ticks) */
-  if (spatial_active && tempo > 0) {
-    int voicenum = trackdescriptor[tracknumber].voicenum;
-    int gi, vi, my_group;
-    my_group = -1;
-    for (gi = 0; gi < spatial_group_count && my_group < 0; gi++) {
-        for (vi = 0; vi < spatial_group_voice_count[gi]; vi++) {
-            if (spatial_group_voices[gi][vi] == voicenum) {
-                my_group = gi;
-                break;
-            }
-        }
-    }
-    if (my_group > 0) {
-        int ms = spatial_delay_ms[0][my_group];
-        if (ms > 0) {
-            int ticks = (int)((long)ms * division * 1000L / tempo);
-            delta_time += ticks;
-        }
-    }
-  }
-
-  /* BREATH: insert micro-rest before note at phrase boundaries */
-  if (breath_ticks > 0) {
+    if (breath_ticks > 0) {
+      int bt = breath_ticks;
+      if (bt > division / 2) bt = division / 2;
       if (breath_pending) {
-          delta_time += breath_ticks;
-          breath_pending = 0;
-      }
-      if (breath_after_dur > 0 && breath_prev_dt > breath_after_dur) {
-          delta_time += breath_ticks;
+        trans += bt;
+        breath_pending = 0;
+      } else if (breath_after_dur > 0 && breath_prev_dt > breath_after_dur) {
+        trans += bt;
       }
       breath_prev_dt = 0;
+    }
+
+    base_tick = grid_tick + pocket;
+    if (base_tick < 0L) base_tick = 0L;
+    target_tick = base_tick + trans;
+    if (target_tick < 0L) target_tick = 0L;
+
+    actual_now = tracklen + delta_time;
+    shift = target_tick - actual_now;
+    if (delta_time + shift < 0L) shift = -delta_time;
+    delta_time += shift;
+
+    excess = (tracklen + delta_time) - base_tick;
+    if (excess > 0L) note_excess_delay = (int)excess;
   }
 
   /* GRAVITY: velocity weighting per bar within phrase */
@@ -2894,78 +2968,37 @@ static void delay(a, b, c)
 /* wait for time a/b */
 int a, b, c;
 {
-  int dt;
+  int dt, dt_nom;
 
-  dt = (div_factor*a)/b + c;
+  dt_nom = (div_factor*a)/b + c;
   err_num = err_num * b + ((div_factor*a)%b)*err_denom;
   err_denom = err_denom * b;
   reduce(&err_num, &err_denom);
-  dt = dt + (err_num/err_denom);
+  dt_nom = dt_nom + (err_num/err_denom);
   err_num = err_num%err_denom;
+  dt = dt_nom;
 
-  /* --- Pneuma transforms --- */
-
-  /* Heartbeat: sinusoidal modulation based on position in piece.
-   * Breathing cycle = 8 quarter notes. Scale dt by sine factor. */
-  if (pneuma_heartbeat_var > 0.0) {
-      double cycle = 8.0 * division;
-      double phase = 2.0 * M_PI * (double)tracklen / cycle;
-      double scale = 1.0 + pneuma_heartbeat_var * sin(phase);
-      dt = (int)(dt * scale);
-      if (dt < 1) dt = 1;
+  /* [FIX] 2026-12-27: Advance exact nominal grid_tick and compensate any onset micro-timing shift
+   * so cumulative inter-voice drift is strictly 0 across all ENSEMBLE/PNEUMA/SPATIAL/BREATH/GRAVITY directives. */
+  if (noteson || wordson || gchordson || drumson || droneon) {
+    grid_tick += (long)dt_nom;
+    if (has_microtiming_active()) {
+      long pocket = get_voice_pocket_ticks();
+      long desired_end = grid_tick + pocket;
+      long actual_now = tracklen + delta_time;
+      long compensated;
+      if (desired_end < 1L) desired_end = 1L;
+      compensated = desired_end - actual_now + (long)totalnotedelay;
+      if (compensated < 1L) compensated = 1L;
+      dt = (int)compensated;
+    }
   }
 
-  /* Drift: random walk that accumulates per beat.
-   * Advances the accumulator proportional to dt. */
-  if (pneuma_drift_rate > 0.0) {
-      double step = pneuma_drift_rate * (double)dt;
-      pneuma_drift_accum += (ranfrac() - 0.5) * 2.0 * step;
-      /* soft clamp at ±4% of a quarter note */
-      {
-          double max_drift = 0.04 * division;
-          if (pneuma_drift_accum > max_drift) pneuma_drift_accum = max_drift;
-          if (pneuma_drift_accum < -max_drift) pneuma_drift_accum = -max_drift;
-      }
-      dt += (int)pneuma_drift_accum;
-      if (dt < 1) dt = 1;
-  }
-
-  /* Free time: treat durations as proportional suggestions.
-   * Apply random scaling ±20% to each duration. */
-  if (pneuma_free) {
-      double scale = 0.8 + ranfrac() * 0.4;
-      dt = (int)(dt * scale);
-      if (dt < 1) dt = 1;
-  }
-
-  /* Rubato: per-beat stretch factors within the bar. */
-  if (pneuma_rubato_len > 0 && barsize > 0) {
-      int beat_pos = 0;
-      if (bar_denom != 0) {
-          beat_pos = (bar_num * pneuma_rubato_len) / (bar_denom * barsize);
-      }
-      if (beat_pos >= pneuma_rubato_len) beat_pos = pneuma_rubato_len - 1;
-      if (beat_pos >= 0) {
-          dt = (int)(dt * pneuma_rubato[beat_pos]);
-          if (dt < 1) dt = 1;
-      }
-  }
-
-  /* --- End Pneuma transforms --- */
-
-  /* GRAVITY: agogic (duration) weighting per bar within phrase */
-  if (gravity_dur_len > 0 && gravity_phrase_len > 0 && barno >= 0) {
-      int gpos = barno % gravity_phrase_len;
-      if (gpos < gravity_dur_len) {
-          dt = (int)(dt * gravity_dur_weights[gpos]);
-          if (dt < 1) dt = 1;
-      }
-  }
-
-  /* BREATH: capture dt for "after long note" detection */
-  breath_prev_dt = dt;
+  /* BREATH: capture nominal dt for "after long note" detection */
+  breath_prev_dt = dt_nom;
 
   timestep(dt, 0);
+  note_excess_delay = 0;
 }
 
 static void save_note(num, denom, pitch, pitchbend, chan, vel)
@@ -3505,6 +3538,8 @@ int xtrack;
   timekey=1;
   tracklen = 0L;
   delta_time = 1L; /* [SS] 2010-07-07 */
+  grid_tick = 1L; /* [FIX] 2026-12-27: match initial delta_time */
+  note_excess_delay = 0;
   delta_time_track0 = 0L; /* [SS] 2010-06-27 */
   trackvoice = xtrack;
   wordson = 0;
@@ -3686,7 +3721,7 @@ int xtrack;
         noteon(j);
         /* set up note off */
        if (channel == 9) 
-        addtoQ(num[j], denom[j], drum_map[pitch[j]], channel, 0, -totalnotedelay -1);
+        addtoQ(num[j], denom[j], drum_map[pitch[j]], channel, 0, -totalnotedelay - note_excess_delay - 1);
         else {
             if ((notecount > 1) && ((note_num * denom[j]) !=  (note_denom * num[j])))
                {
@@ -3748,7 +3783,7 @@ int xtrack;
 		      exit(1);
 	      }
               addtoQ(tnote_num, tnote_denom, pitch[j] + transpose +global_transpose,
-               channel,effecton, -totalnotedelay -1); /* [SS] 2012-12-11 */
+               channel,effecton, -totalnotedelay - note_excess_delay - 1); /* [SS] 2012-12-11 */
                } 
             /* [SS] 2015-06-16 */
             else if (expand) {
@@ -3756,12 +3791,12 @@ int xtrack;
               tnote_denom = note_denom;
                 addfract(&tnote_num,&tnote_denom,expand_num,expand_denom);
                 addtoQ(tnote_num, tnote_denom, pitch[j] + transpose +global_transpose,
-                    channel,effecton, -totalnotedelay -1); /* [SS] 2012-12-11 */
+                    channel,effecton, -totalnotedelay - note_excess_delay - 1); /* [SS] 2012-12-11 */
                 }
             else
             /* [SS] 2015-06-07 inserted effecton */
             addtoQ(note_num, note_denom, pitch[j] + transpose +global_transpose,
-               channel, effecton, -totalnotedelay -1);
+               channel, effecton, -totalnotedelay - note_excess_delay - 1);
              }
 };
       if (!inchord) {
@@ -3787,8 +3822,8 @@ int xtrack;
         noteon(j);
         /* set up note off */
        if (channel == 9) 
-        addtoQ(num[j], denom[j], drum_map[pitch[j]], channel, 0, -totalnotedelay -1);
-        else addtoQ(num[j], denom[j], pitch[j] + transpose +global_transpose, channel, effecton, -totalnotedelay -1);
+        addtoQ(num[j], denom[j], drum_map[pitch[j]], channel, 0, -totalnotedelay - note_excess_delay - 1);
+        else addtoQ(num[j], denom[j], pitch[j] + transpose +global_transpose, channel, effecton, -totalnotedelay - note_excess_delay - 1);
         effecton = 0;
       };
       break;

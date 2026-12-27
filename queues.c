@@ -98,6 +98,7 @@ int effect; /* [SS] 2012-12-11 */
   /*printf("addtoQ: %d %d %d %d %d\n",num,denom,pitch,chan,d); */
 
   wait = ((div_factor*num)/denom) + d;
+  if (wait < 1) wait = 1; /* [FIX] 2026-12-27: prevent negative/zero queue delay when onset lag exceeds short note */
   /* find free space */
   if (freehead == -1) {
     /* printQ(); */
