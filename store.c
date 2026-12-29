@@ -5225,6 +5225,37 @@ if (nofnop == 0) {
    done = 1;
   };
 
+/* [TIER1] 2026-12-28: Standard ABC 2.2 performance articulations & scoop slide */
+ if (strcmp(p, "staccato") == 0) {
+   decorators_passback[STACCATO] = 1;
+   done = 1;
+  };
+
+ if (strcmp(p, "accent") == 0 || strcmp(p, ">") == 0 || strcmp(p, "emphasis") == 0) {
+   addfeature(EFFECT, 10, 0, 0);
+   done = 1;
+  };
+
+ if (strcmp(p, "marcato") == 0) {
+   addfeature(EFFECT, 11, 0, 0);
+   done = 1;
+  };
+
+ if (strcmp(p, "sfz") == 0 || strcmp(p, "sforzando") == 0) {
+   addfeature(EFFECT, 12, 0, 0);
+   done = 1;
+  };
+
+ if (strcmp(p, "tenuto") == 0) {
+   addfeature(EFFECT, 13, 0, 0);
+   done = 1;
+  };
+
+ if (strcmp(p, "slide") == 0) {
+   addfeature(EFFECT, 14, 0, 0);
+   done = 1;
+  };
+
 /* The following instructions were added to avoid numerous
    warnings if they appear in the abc file (in particular the
    files derived from Craig Sapp's kern files using hum2abc).
@@ -5232,15 +5263,7 @@ if (nofnop == 0) {
    2.2 standard, I have yet to implement them.
 */
 
- if (strcmp(s,"accent") == 0) { /* [SS] 2021-01-24 */
-   done = 1;
-   };
-
  if (strcmp(s,"mordent") == 0) { /* [SS] 2021-01-24 */
-   done = 1;
-   };
-
- if (strcmp(s,"sfz") == 0) { /* [SS] 2021-01-24 */
    done = 1;
    };
 

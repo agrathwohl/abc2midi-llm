@@ -158,6 +158,15 @@ int channel, program;
 int channel_in_use[MAXCHANS+3];
 int current_pitchbend[MAXCHANS];
 int current_program[MAXCHANS];
+int channel_bend_range[MAXCHANS];
+/* [TIER1] 2026-12-28: per-note/chord articulation & !slide! state */
+static int note_vel_boost = 0;
+static int note_dur_mode = 0;     /* 0=normal, 1=marcato (3/4 gate), 2=tenuto (full gate, no trim) */
+static int slide_pending = 0;
+static int in_chord_artic = 0;
+static int chord_slide_active = 0;
+static int chord_slide_start_bend = 8192;
+static int slide_effect_for_note = 0;
 int  transpose;
 int  global_transpose=0;
 int chordchannels[10]; /* for handling in voice chords and microtones */
@@ -1836,6 +1845,13 @@ int n;
   else if (single_velocity_inc != 0)
      vel = apply_velocity_increment_for_one_note (vel);
 
+  /* [TIER1] 2026-12-28: !accent!/!>!, !marcato!, !sfz!, !tenuto! velocity boost */
+  if (note_vel_boost != 0) {
+    vel += note_vel_boost;
+    if (vel > 127) vel = 127;
+    if (vel < 1) vel = 1;
+  }
+
   /* [FIX] 2026-12-27: Zero-drift micro-timing (ENSEMBLE pocket, SPATIAL delay, PNEUMA, BREATH, GRAVITY).
    * Positions the note relative to the exact nominal grid_tick instead of accumulating delta_time shifts.
    * For chords, only the first note of the chord applies the group shift so chord tones stay aligned. */
@@ -1917,6 +1933,36 @@ int n;
         ccdata[1] = (char)cc_val;
         write_event(control_change, channel, ccdata, 2);
       }
+    }
+    /* [TIER1] 2026-12-28: !slide! upward scoop onset pitch bend */
+    slide_effect_for_note = 0;
+    if (channel != 9) {
+      if (slide_pending && notecount <= 1) {
+        int target_b = (final_bend == 0) ? 8192 : final_bend;
+        int range_s = (channel >= 0 && channel < MAXCHANS && channel_bend_range[channel] > 0)
+                        ? channel_bend_range[channel] : 2;
+        int scoop_u = (int)((1.5 * 8192.0) / (double)range_s);
+        int start_b = target_b - scoop_u;
+        int max_ticks;
+        if (start_b < 0) start_b = 0;
+        if (start_b != target_b) {
+          max_ticks = (tempo > 0) ? (int)((90L * (long)division * 1000L) / tempo) : (division / 6);
+          if (max_ticks < 16) max_ticks = 16;
+          if (max_ticks > division / 2) max_ticks = division / 2;
+          set_next_Q_slide(start_b, target_b, max_ticks);
+          slide_effect_for_note = 11;
+          final_bend = start_b;
+          if (notecount == 1) {
+            chord_slide_active = 1;
+            chord_slide_start_bend = start_b;
+          }
+        }
+        slide_pending = 0;
+      } else if (notecount > 1 && chord_slide_active) {
+        final_bend = chord_slide_start_bend;
+      }
+    } else {
+      slide_pending = 0;
     }
     if (channel == 9) noteon_data(pitch[n], final_bend, channel, vel);
     else noteon_data(pitch[n] + transpose + global_transpose, final_bend, channel, vel);
@@ -2384,6 +2430,9 @@ int noteson;
      int semis;
      semis = readsnump(&p);
      midiPitchBendRange(semis);
+     if (channel >= 0 && channel < MAXCHANS && semis > 0 && semis <= 48) {
+       channel_bend_range[channel] = semis;
+     }
      done = 1;
      }
 
@@ -3459,6 +3508,7 @@ abc.sourceforge.net/standard/abc2-draft.html
   for (i=0;i<MAXCHANS;i++) {
     current_pitchbend[i] = 8192; /* neutral */
     current_program[i] = 0; /* acoustic piano */
+    channel_bend_range[i] = 2; /* standard GM +-2 semitones */
     }
 }
 
@@ -3564,6 +3614,13 @@ int xtrack;
   bendtype = 1; /* [SS] 2014-09-11 */
   single_velocity_inc = 0;
   single_velocity = -1;
+  note_vel_boost = 0;
+  note_dur_mode = 0;
+  slide_pending = 0;
+  in_chord_artic = 0;
+  chord_slide_active = 0;
+  chord_slide_start_bend = 8192;
+  slide_effect_for_note = 0;
 
   bendstate = 8192; /* [SS] 2014-09-10 */
   for (i=0;i<16; i++) benddata[i] = 0;
@@ -3747,8 +3804,8 @@ int xtrack;
                 artic_scale *= artic_staccato * 2.0;
                 lookahead = j + 2;
               }
-              /* repeated pitch shortening */
-              if (artic_repeated > 0.0 && artic_prev_pitch >= 0
+              /* repeated pitch shortening (tenuto preserves full gate) */
+              if (artic_repeated > 0.0 && note_dur_mode != 2 && artic_prev_pitch >= 0
                   && pitch[j] == artic_prev_pitch) {
                 artic_scale *= artic_repeated;
               }
@@ -3771,32 +3828,41 @@ int xtrack;
               }
               artic_prev_pitch = pitch[j];
             }
+            /* [TIER1] 2026-12-28: !marcato! crisp 3/4 gate */
+            if (note_dur_mode == 1 && channel != 9) {
+              note_num = note_num * 3;
+              note_denom = note_denom * 4;
+              reduce(&note_num, &note_denom);
+            }
 /* turn off slurring prematurely to separate two slurs in a row */
             if (slurring && feature[j+2] == SLUR_OFF) slurring = 0; /* [SS] 2011-11-30 */
-            if (trim && !slurring && !graceflag) {
-              tnote_num = note_num;
-              tnote_denom = note_denom;
-              if (gtfract(note_num,note_denom,trim_num,trim_denom))
-                addfract(&tnote_num,&tnote_denom,-trim_num,trim_denom);
-	      if (tnote_denom <= 0) {
-		      event_error("note length denominator is zero or less"); /* [SS] 2020-01-14 to prevent infinite loop on some systems */
-		      exit(1);
-	      }
-              addtoQ(tnote_num, tnote_denom, pitch[j] + transpose +global_transpose,
-               channel,effecton, -totalnotedelay - note_excess_delay - 1); /* [SS] 2012-12-11 */
-               } 
-            /* [SS] 2015-06-16 */
-            else if (expand) {
-              tnote_num = note_num;
-              tnote_denom = note_denom;
+            {
+              int note_eff = (effecton != 0) ? effecton : slide_effect_for_note;
+              if (trim && !slurring && !graceflag && note_dur_mode != 2) {
+                tnote_num = note_num;
+                tnote_denom = note_denom;
+                if (gtfract(note_num,note_denom,trim_num,trim_denom))
+                  addfract(&tnote_num,&tnote_denom,-trim_num,trim_denom);
+                if (tnote_denom <= 0) {
+                  event_error("note length denominator is zero or less"); /* [SS] 2020-01-14 to prevent infinite loop on some systems */
+                  exit(1);
+                }
+                addtoQ(tnote_num, tnote_denom, pitch[j] + transpose +global_transpose,
+                 channel, note_eff, -totalnotedelay - note_excess_delay - 1); /* [SS] 2012-12-11 */
+              }
+              /* [SS] 2015-06-16 */
+              else if (expand) {
+                tnote_num = note_num;
+                tnote_denom = note_denom;
                 addfract(&tnote_num,&tnote_denom,expand_num,expand_denom);
                 addtoQ(tnote_num, tnote_denom, pitch[j] + transpose +global_transpose,
-                    channel,effecton, -totalnotedelay - note_excess_delay - 1); /* [SS] 2012-12-11 */
-                }
-            else
-            /* [SS] 2015-06-07 inserted effecton */
-            addtoQ(note_num, note_denom, pitch[j] + transpose +global_transpose,
-               channel, effecton, -totalnotedelay - note_excess_delay - 1);
+                    channel, note_eff, -totalnotedelay - note_excess_delay - 1); /* [SS] 2012-12-11 */
+              }
+              else
+                /* [SS] 2015-06-07 inserted effecton */
+                addtoQ(note_num, note_denom, pitch[j] + transpose +global_transpose,
+                   channel, note_eff, -totalnotedelay - note_excess_delay - 1);
+            }
              }
 };
       if (!inchord) {
@@ -3806,6 +3872,12 @@ int xtrack;
         totalnotedelay=0;
       };
       effecton = 0;  /* [SS] 2012-12-11 */
+      slide_effect_for_note = 0;
+      if (!inchord || !in_chord_artic) {
+        note_vel_boost = 0;
+        note_dur_mode = 0;
+        slide_pending = 0;
+      }
       break;
     case TNOTE:
 	onemorenote = 1;
@@ -3819,12 +3891,20 @@ int xtrack;
         write_syllable(j);
       };
       if (noteson) {
+        int note_eff;
         noteon(j);
+        note_eff = (effecton != 0) ? effecton : slide_effect_for_note;
         /* set up note off */
        if (channel == 9) 
         addtoQ(num[j], denom[j], drum_map[pitch[j]], channel, 0, -totalnotedelay - note_excess_delay - 1);
-        else addtoQ(num[j], denom[j], pitch[j] + transpose +global_transpose, channel, effecton, -totalnotedelay - note_excess_delay - 1);
+        else addtoQ(num[j], denom[j], pitch[j] + transpose +global_transpose, channel, note_eff, -totalnotedelay - note_excess_delay - 1);
         effecton = 0;
+        slide_effect_for_note = 0;
+        if (!inchord || !in_chord_artic) {
+          note_vel_boost = 0;
+          note_dur_mode = 0;
+          slide_pending = 0;
+        }
       };
       break;
     case OLDTIE:
@@ -3837,10 +3917,18 @@ int xtrack;
       if (!inchord) {
         delay(num[j], denom[j], 0);
         addunits(num[j], denom[j]);
+        note_vel_boost = 0;
+        note_dur_mode = 0;
+        slide_pending = 0;
+        in_chord_artic = 0;
+        chord_slide_active = 0;
+        slide_effect_for_note = 0;
       };
       break;
     case CHORDON:
       inchord = 1;
+      in_chord_artic = (note_vel_boost != 0 || note_dur_mode != 0 || slide_pending != 0) ? 1 : 0;
+      chord_slide_active = 0;
       break;
     case CHORDOFF:
     case CHORDOFFEX:
@@ -3848,6 +3936,12 @@ int xtrack;
         write_syllable(j);
       };
       inchord = 0;
+      note_vel_boost = 0;
+      note_dur_mode = 0;
+      slide_pending = 0;
+      in_chord_artic = 0;
+      chord_slide_active = 0;
+      slide_effect_for_note = 0;
       delay(num[j], denom[j], 0);
       totalnotedelay=0;
       notecount=0;
@@ -4214,8 +4308,29 @@ int xtrack;
     case EFFECT: 
        if (pitch[j] == 1) /* [SS] 2015-07-26 */
            effecton = bendtype;  /* [SS] 2012-12-11 2014-09-11 */
-       else
+       else if (pitch[j] == 2)
            effecton = 10;
+       else if (pitch[j] == 10) { /* !accent! / !>! / !emphasis! */
+           note_vel_boost += 20;
+           if (note_vel_boost > 48) note_vel_boost = 48;
+       }
+       else if (pitch[j] == 11) { /* !marcato! */
+           note_vel_boost += 28;
+           if (note_vel_boost > 48) note_vel_boost = 48;
+           note_dur_mode = 1;
+       }
+       else if (pitch[j] == 12) { /* !sfz! / !sforzando! */
+           note_vel_boost += 32;
+           if (note_vel_boost > 48) note_vel_boost = 48;
+       }
+       else if (pitch[j] == 13) { /* !tenuto! */
+           note_vel_boost += 6;
+           if (note_vel_boost > 48) note_vel_boost = 48;
+           if (note_dur_mode == 0) note_dur_mode = 2;
+       }
+       else if (pitch[j] == 14) { /* !slide! */
+           slide_pending = 1;
+       }
        break;
     
     default:

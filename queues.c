@@ -49,10 +49,17 @@ struct Qitem {
   int pitch;
   int chan;
   int effect;  /* [SS] 2012-12-11 */
+  int slide_start;     /* [TIER1] 2026-12-28: !slide! scoop onset pitch bend */
+  int slide_target;    /* [TIER1] 2026-12-28: !slide! scoop settled target bend */
+  int slide_max_ticks; /* [TIER1] 2026-12-28: !slide! max scoop duration in ticks */
   int next;
 };
 struct Qitem Q[QSIZE+1];
 int Qhead, freehead, freetail;
+static int next_q_slide_start = 8192;
+static int next_q_slide_target = 8192;
+static int next_q_slide_max_ticks = 0;
+extern int current_pitchbend[]; /* from genmidi.c */
 extern int totalnotedelay; /* from genmidi.c [SS] */
 extern int notedelay;      /* from genmidi.c [SS] */
 extern int bendvelocity;   /* from genmidi.c [SS] */
@@ -87,6 +94,14 @@ void set_control_defaults() {
 /* at the same as specifiedy abc standard, so the delay of the*/
 /* other notes cached in the Q structure should be set to zero.*/
 
+void set_next_Q_slide(start_bend, target_bend, max_ticks)
+int start_bend, target_bend, max_ticks;
+{
+  next_q_slide_start = start_bend;
+  next_q_slide_target = target_bend;
+  next_q_slide_max_ticks = max_ticks;
+}
+
 void addtoQ(num, denom, pitch, chan, effect, d)
 int num, denom, pitch, chan, d;
 int effect; /* [SS] 2012-12-11 */
@@ -111,6 +126,16 @@ int effect; /* [SS] 2012-12-11 */
   Q[i].pitch = pitch;
   Q[i].chan = chan;
   Q[i].effect = effect;  /* [SS] 2012-12-11 */
+  if (effect == 11) {
+    Q[i].slide_start = next_q_slide_start;
+    Q[i].slide_target = next_q_slide_target;
+    Q[i].slide_max_ticks = next_q_slide_max_ticks;
+    next_q_slide_max_ticks = 0;
+  } else {
+    Q[i].slide_start = 8192;
+    Q[i].slide_target = 8192;
+    Q[i].slide_max_ticks = 0;
+  }
   /* find place in queue */
   ptr = &Qhead;
   done = 0;
@@ -122,7 +147,16 @@ int effect; /* [SS] 2012-12-11 */
       done = 1;
     } else {
       if (Q[*ptr].delay > wait) {
-        Q[*ptr].delay = Q[*ptr].delay - wait -notedelay;
+        int rem = Q[*ptr].delay - wait - notedelay;
+        if (rem <= 0 && Q[*ptr].effect == 11 && Q[i].effect == 0 && Q[*ptr].chan == chan) {
+          /* Transfer chord !slide! onto whichever simultaneous chord note expires first */
+          Q[i].effect = 11;
+          Q[i].slide_start = Q[*ptr].slide_start;
+          Q[i].slide_target = Q[*ptr].slide_target;
+          Q[i].slide_max_ticks = Q[*ptr].slide_max_ticks;
+          Q[*ptr].effect = 0;
+        }
+        Q[*ptr].delay = rem;
         if (Q[*ptr].delay < 0) Q[*ptr].delay = 0;
         Q[i].next = *ptr;
         Q[i].delay = wait;
@@ -553,6 +587,48 @@ void note_effect5(chan)
 
 
 
+/* [TIER1] 2026-12-28: !slide! upward scoop into note (ABC 2.2 section 4.14) */
+void note_effect_slide() {
+  int chan = Q[Qhead].chan;
+  int start_b = Q[Qhead].slide_start;
+  int target_b = Q[Qhead].slide_target;
+  int max_ticks = Q[Qhead].slide_max_ticks;
+  long orig_dt = delta_time;
+  char data[2];
+
+  if (orig_dt >= 12 && start_b != target_b) {
+    long scoop_ticks = orig_dt / 4;
+    long t_prev = 0;
+    int steps, k;
+    if (max_ticks > 0 && scoop_ticks > (long)max_ticks) scoop_ticks = (long)max_ticks;
+    if (scoop_ticks < 8) scoop_ticks = (orig_dt / 2 < 8) ? (orig_dt / 2) : 8;
+    if (scoop_ticks >= orig_dt) scoop_ticks = orig_dt - 1;
+    steps = (scoop_ticks >= 24) ? 8 : (int)(scoop_ticks / 2);
+    if (steps < 2) steps = 2;
+    for (k = 1; k <= steps; k++) {
+      long t_k = (scoop_ticks * (long)k) / (long)steps;
+      long step_dt = t_k - t_prev;
+      double u = (double)k / (double)steps;
+      double ease = 1.0 - (1.0 - u) * (1.0 - u);
+      int pb = (k == steps) ? target_b : (start_b + (int)((double)(target_b - start_b) * ease + 0.5));
+      t_prev = t_k;
+      if (pb > 16383) pb = 16383;
+      if (pb < 0) pb = 0;
+      data[0] = (char)(pb & 0x7f);
+      data[1] = (char)((pb >> 7) & 0x7f);
+      mf_write_midi_event(step_dt, pitch_wheel, chan, data, 2);
+      delta_time -= step_dt;
+    }
+  } else if (start_b != target_b) {
+    data[0] = (char)(target_b & 0x7f);
+    data[1] = (char)((target_b >> 7) & 0x7f);
+    mf_write_midi_event(0, pitch_wheel, chan, data, 2);
+  }
+  midi_noteoff(delta_time, Q[Qhead].pitch, chan);
+  bendstate = target_b;
+  if (chan >= 0 && chan < 16) current_pitchbend[chan] = target_b;
+}
+
 /* timestep is called by delay() in genmidi.c typically at the */
 /* end of a note, chord or rest. It is also called by clearQ in*/
 /* this file. Timestep, is not only responsible for sending the*/
@@ -613,6 +689,10 @@ int atend;
              case 10:
                 /*note_effect4(Q[Qhead].chan);*/
                 note_effect5(Q[Qhead].chan);
+                break;
+
+             case 11:
+                note_effect_slide();
                 break;
            } 
           delta_time = 0L;}
