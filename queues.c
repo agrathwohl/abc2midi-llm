@@ -34,6 +34,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include "queues.h"
 #include "abc.h"
 #include "genmidi.h"
@@ -49,9 +50,12 @@ struct Qitem {
   int pitch;
   int chan;
   int effect;  /* [SS] 2012-12-11 */
-  int slide_start;     /* [TIER1] 2026-12-28: !slide! scoop onset pitch bend */
-  int slide_target;    /* [TIER1] 2026-12-28: !slide! scoop settled target bend */
-  int slide_max_ticks; /* [TIER1] 2026-12-28: !slide! max scoop duration in ticks */
+  int slide_start;       /* [TIER1/2]: glide start pitch bend */
+  int slide_target;      /* [TIER1/2]: glide target pitch bend */
+  int slide_max_ticks;   /* [TIER1]: max scoop duration in ticks (0 = use frac_pct) */
+  int slide_curve;       /* 0=scoop ease-out, 1=linear, 2=exp, 3=log */
+  int slide_frac_pct;    /* 0=scoop (25% capped), 1..100=glide fraction of note dur */
+  int slide_reset_after; /* 1=reset pitch wheel to 8192 right after noteoff (departure !gliss!) */
   int next;
 };
 struct Qitem Q[QSIZE+1];
@@ -59,6 +63,9 @@ int Qhead, freehead, freetail;
 static int next_q_slide_start = 8192;
 static int next_q_slide_target = 8192;
 static int next_q_slide_max_ticks = 0;
+static int next_q_slide_curve = 0;
+static int next_q_slide_frac_pct = 0;
+static int next_q_slide_reset_after = 0;
 extern int current_pitchbend[]; /* from genmidi.c */
 extern int totalnotedelay; /* from genmidi.c [SS] */
 extern int notedelay;      /* from genmidi.c [SS] */
@@ -100,6 +107,20 @@ int start_bend, target_bend, max_ticks;
   next_q_slide_start = start_bend;
   next_q_slide_target = target_bend;
   next_q_slide_max_ticks = max_ticks;
+  next_q_slide_curve = 0;
+  next_q_slide_frac_pct = 0;
+  next_q_slide_reset_after = 0;
+}
+
+void set_next_Q_gliss(start_bend, target_bend, max_ticks, curve, frac_pct, reset_after)
+int start_bend, target_bend, max_ticks, curve, frac_pct, reset_after;
+{
+  next_q_slide_start = start_bend;
+  next_q_slide_target = target_bend;
+  next_q_slide_max_ticks = max_ticks;
+  next_q_slide_curve = curve;
+  next_q_slide_frac_pct = frac_pct;
+  next_q_slide_reset_after = reset_after;
 }
 
 void addtoQ(num, denom, pitch, chan, effect, d)
@@ -130,11 +151,19 @@ int effect; /* [SS] 2012-12-11 */
     Q[i].slide_start = next_q_slide_start;
     Q[i].slide_target = next_q_slide_target;
     Q[i].slide_max_ticks = next_q_slide_max_ticks;
+    Q[i].slide_curve = next_q_slide_curve;
+    Q[i].slide_frac_pct = next_q_slide_frac_pct;
+    Q[i].slide_reset_after = next_q_slide_reset_after;
     next_q_slide_max_ticks = 0;
+    next_q_slide_frac_pct = 0;
+    next_q_slide_reset_after = 0;
   } else {
     Q[i].slide_start = 8192;
     Q[i].slide_target = 8192;
     Q[i].slide_max_ticks = 0;
+    Q[i].slide_curve = 0;
+    Q[i].slide_frac_pct = 0;
+    Q[i].slide_reset_after = 0;
   }
   /* find place in queue */
   ptr = &Qhead;
@@ -154,6 +183,9 @@ int effect; /* [SS] 2012-12-11 */
           Q[i].slide_start = Q[*ptr].slide_start;
           Q[i].slide_target = Q[*ptr].slide_target;
           Q[i].slide_max_ticks = Q[*ptr].slide_max_ticks;
+          Q[i].slide_curve = Q[*ptr].slide_curve;
+          Q[i].slide_frac_pct = Q[*ptr].slide_frac_pct;
+          Q[i].slide_reset_after = Q[*ptr].slide_reset_after;
           Q[*ptr].effect = 0;
         }
         Q[*ptr].delay = rem;
@@ -587,30 +619,50 @@ void note_effect5(chan)
 
 
 
-/* [TIER1] 2026-12-28: !slide! upward scoop into note (ABC 2.2 section 4.14) */
+/* [TIER1/2] 2026-12-28/29: !slide! scoop + %%GLISS / !gliss! continuous pitch trajectories */
 void note_effect_slide() {
   int chan = Q[Qhead].chan;
   int start_b = Q[Qhead].slide_start;
   int target_b = Q[Qhead].slide_target;
   int max_ticks = Q[Qhead].slide_max_ticks;
+  int curve = Q[Qhead].slide_curve;
+  int frac_pct = Q[Qhead].slide_frac_pct;
+  int reset_after = Q[Qhead].slide_reset_after;
   long orig_dt = delta_time;
   char data[2];
 
   if (orig_dt >= 12 && start_b != target_b) {
-    long scoop_ticks = orig_dt / 4;
+    long glide_ticks;
     long t_prev = 0;
     int steps, k;
-    if (max_ticks > 0 && scoop_ticks > (long)max_ticks) scoop_ticks = (long)max_ticks;
-    if (scoop_ticks < 8) scoop_ticks = (orig_dt / 2 < 8) ? (orig_dt / 2) : 8;
-    if (scoop_ticks >= orig_dt) scoop_ticks = orig_dt - 1;
-    steps = (scoop_ticks >= 24) ? 8 : (int)(scoop_ticks / 2);
-    if (steps < 2) steps = 2;
+    if (frac_pct > 0) {
+      if (frac_pct > 100) frac_pct = 100;
+      glide_ticks = (orig_dt * (long)frac_pct) / 100L;
+      if (glide_ticks < 8L) glide_ticks = (orig_dt / 2L < 8L) ? (orig_dt / 2L) : 8L;
+      if (glide_ticks >= orig_dt) glide_ticks = orig_dt - 1L;
+      steps = (int)(glide_ticks / 12L);
+      if (steps < 4) steps = 4;
+      if (steps > 24) steps = 24;
+      if (steps > (int)glide_ticks) steps = (int)glide_ticks;
+    } else {
+      glide_ticks = orig_dt / 4L;
+      if (max_ticks > 0 && glide_ticks > (long)max_ticks) glide_ticks = (long)max_ticks;
+      if (glide_ticks < 8L) glide_ticks = (orig_dt / 2L < 8L) ? (orig_dt / 2L) : 8L;
+      if (glide_ticks >= orig_dt) glide_ticks = orig_dt - 1L;
+      steps = (glide_ticks >= 24L) ? 8 : (int)(glide_ticks / 2L);
+      if (steps < 2) steps = 2;
+    }
     for (k = 1; k <= steps; k++) {
-      long t_k = (scoop_ticks * (long)k) / (long)steps;
+      long t_k = (glide_ticks * (long)k) / (long)steps;
       long step_dt = t_k - t_prev;
       double u = (double)k / (double)steps;
-      double ease = 1.0 - (1.0 - u) * (1.0 - u);
-      int pb = (k == steps) ? target_b : (start_b + (int)((double)(target_b - start_b) * ease + 0.5));
+      double ease;
+      int pb;
+      if (curve == 1) ease = u;                                        /* linear */
+      else if (curve == 2) ease = (exp(3.0 * u) - 1.0) / (exp(3.0) - 1.0); /* exponential */
+      else if (curve == 3) ease = log(1.0 + 9.0 * u) / log(10.0);     /* logarithmic */
+      else ease = 1.0 - (1.0 - u) * (1.0 - u);                        /* scoop ease-out */
+      pb = (k == steps) ? target_b : (start_b + (int)((double)(target_b - start_b) * ease + 0.5));
       t_prev = t_k;
       if (pb > 16383) pb = 16383;
       if (pb < 0) pb = 0;
@@ -619,14 +671,22 @@ void note_effect_slide() {
       mf_write_midi_event(step_dt, pitch_wheel, chan, data, 2);
       delta_time -= step_dt;
     }
-  } else if (start_b != target_b) {
+  } else if (start_b != target_b && !reset_after) {
     data[0] = (char)(target_b & 0x7f);
     data[1] = (char)((target_b >> 7) & 0x7f);
     mf_write_midi_event(0, pitch_wheel, chan, data, 2);
   }
   midi_noteoff(delta_time, Q[Qhead].pitch, chan);
-  bendstate = target_b;
-  if (chan >= 0 && chan < 16) current_pitchbend[chan] = target_b;
+  if (reset_after) {
+    data[0] = (char)(8192 & 0x7f);
+    data[1] = (char)((8192 >> 7) & 0x7f);
+    mf_write_midi_event(0, pitch_wheel, chan, data, 2);
+    bendstate = 8192;
+    if (chan >= 0 && chan < 16) current_pitchbend[chan] = 8192;
+  } else {
+    bendstate = target_b;
+    if (chan >= 0 && chan < 16) current_pitchbend[chan] = target_b;
+  }
 }
 
 /* timestep is called by delay() in genmidi.c typically at the */

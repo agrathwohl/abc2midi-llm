@@ -315,6 +315,24 @@ int spectral_cc_num[SPECTRAL_MAX_CC];
 double spectral_cc_scale[SPECTRAL_MAX_CC];
 int spectral_cc_count = 0;
 
+/* [TIER2] 2026-12-29: %%GLISS continuous pitch trajectories & legato portamento */
+int gliss_curve = 1;                /* 1=linear, 2=exponential, 3=logarithmic */
+double gliss_portamento = 0.0;      /* 0.0=off, (0.0..1.0]=glide fraction of note dur */
+int gliss_range_explicit = 0;       /* 1 if user explicitly set %%GLISS range N */
+int gliss_rpn_sent[MAXCHANS];       /* RPN 0 emitted for channel in current track */
+static int gliss_depart_pending = 0; /* !gliss! / !glissando! lookahead glide */
+static double gliss_prev_semis = -9999.0;
+
+/* [TIER2] 2026-12-29: %%GROOVE / %%METER sub-beat swing, bar weights & polymetric cycles */
+#define METER_MAX_STEPS 32
+double groove_swing = 0.0;          /* 0.0=off, 0.50..0.75 swing ratio */
+int groove_swing_grid = 8;          /* 4, 8 (default), 16, 32 */
+double meter_weights[METER_MAX_STEPS];
+int meter_weight_len = 0;
+double meter_cycle_weights[METER_MAX_STEPS];
+int meter_cycle_len = 0;
+int meter_cycle_grid = 8;           /* 4, 8 (default), 16, 32 */
+
 /* [SHADOW] 2026-04-02: no genmidi.c state needed — parsed by apply_shadows() pre-pass */
 
 /* channel 10 drum handling */
@@ -1731,7 +1749,7 @@ static int has_microtiming_active()
           pneuma_drift_rate > 0.0 || pneuma_free || pneuma_rubato_len > 0 ||
           ensemble_global_offset != 0 || ensemble_voice_offset != 0 ||
           ensemble_jitter > 0 || spatial_active || breath_ticks > 0 ||
-          gravity_dur_len > 0);
+          gravity_dur_len > 0 || groove_swing > 0.50);
 }
 
 static long get_voice_pocket_ticks()
@@ -1805,7 +1823,34 @@ static long get_bounded_phase_offset()
   }
   if (off > max_off) off = max_off;
   if (off < -max_off) off = -max_off;
+
+  /* [TIER2] 2026-12-29: %%GROOVE swing F [grid] — zero-drift off-beat delay */
+  if (groove_swing > 0.50 && groove_swing_grid > 0 && bar_denom > 0 && b_num > 0) {
+    long pair_ticks = ((long)division * 8L) / (long)groove_swing_grid;
+    if (pair_ticks >= 8L) {
+      long bar_tick = ((long)bar_num * (long)b_denom * (long)division) / ((long)bar_denom * (long)b_num);
+      long pos_in_pair = bar_tick % pair_ticks;
+      long half_pair = pair_ticks / 2L;
+      if (labs(pos_in_pair - half_pair) <= 2L) {
+        double swing_ticks = (groove_swing - 0.5) * (double)pair_ticks;
+        if (swing_ticks > (double)(pair_ticks / 4L)) swing_ticks = (double)(pair_ticks / 4L);
+        off += swing_ticks;
+      }
+    }
+  }
+
   return (long)off;
+}
+
+static int find_next_melodic_note(int idx)
+{
+  int k;
+  for (k = idx + 1; k < notes; k++) {
+    int f = feature[k];
+    if (f == NOTE || f == TNOTE) return k;
+    if (f == REST || f == VOICE || f == CHORDON || f == THICK_THIN || f == DOUBLE_BAR) return -1;
+  }
+  return -1;
 }
 
 static void noteon(n)
@@ -1903,6 +1948,30 @@ int n;
       }
   }
 
+  /* [TIER2] 2026-12-29: %%METER weight (per-bar subdivision hierarchy) */
+  if (meter_weight_len > 0 && barsize > 0 && bar_denom > 0) {
+      int slot = (bar_num * meter_weight_len) / (bar_denom * barsize);
+      if (slot < 0) slot = 0;
+      if (slot >= meter_weight_len) slot = meter_weight_len - 1;
+      vel = (int)((double)vel * meter_weights[slot] + 0.5);
+      if (vel > 127) vel = 127;
+      if (vel < 1) vel = 1;
+  }
+
+  /* [TIER2] 2026-12-29: %%METER cycle (cross-bar polymetric accent cycle) */
+  if (meter_cycle_len > 0 && meter_cycle_grid > 0) {
+      long step_ticks = ((long)division * 4L) / (long)meter_cycle_grid;
+      if (step_ticks > 0L) {
+          long step_idx = ((grid_tick - 1L) + step_ticks / 2L) / step_ticks;
+          int cpos;
+          if (step_idx < 0L) step_idx = 0L;
+          cpos = (int)(step_idx % (long)meter_cycle_len);
+          vel = (int)((double)vel * meter_cycle_weights[cpos] + 0.5);
+          if (vel > 127) vel = 127;
+          if (vel < 1) vel = 1;
+      }
+  }
+
   /* [DYNAMICS] 2026-04-01: attack boost on first note of transition */
   if (dynamics_in_transition && dynamics_notes_done == 1 && dynamics_attack != 1.0) {
       vel = (int)(vel * dynamics_attack);
@@ -1934,16 +2003,28 @@ int n;
         write_event(control_change, channel, ccdata, 2);
       }
     }
-    /* [TIER1] 2026-12-28: !slide! upward scoop onset pitch bend */
+    /* [TIER1/2] 2026-12-28/29: !slide! scoop, !gliss! departure glide, & %%GLISS portamento */
     slide_effect_for_note = 0;
     if (channel != 9) {
+      int eff_pitch = pitch[n] + transpose + global_transpose;
+      double micro_semis = (final_bend != 0 && final_bend != 8192)
+                             ? (((double)(final_bend - 8192) / 8192.0) * 2.0) : 0.0;
+      double curr_semis = (double)eff_pitch + micro_semis;
+      int range_s = (channel >= 0 && channel < MAXCHANS && channel_bend_range[channel] > 0)
+                      ? channel_bend_range[channel] : 2;
+      if (range_s != 2 && channel >= 0 && channel < MAXCHANS && !gliss_rpn_sent[channel]) {
+        midiPitchBendRange(range_s);
+        gliss_rpn_sent[channel] = 1;
+      }
       if (slide_pending && notecount <= 1) {
-        int target_b = (final_bend == 0) ? 8192 : final_bend;
-        int range_s = (channel >= 0 && channel < MAXCHANS && channel_bend_range[channel] > 0)
-                        ? channel_bend_range[channel] : 2;
+        int target_b = (range_s == 2)
+                         ? ((final_bend == 0) ? 8192 : final_bend)
+                         : (8192 + (int)((micro_semis * 8192.0) / (double)range_s));
         int scoop_u = (int)((1.5 * 8192.0) / (double)range_s);
         int start_b = target_b - scoop_u;
         int max_ticks;
+        if (target_b < 0) target_b = 0;
+        if (target_b > 16383) target_b = 16383;
         if (start_b < 0) start_b = 0;
         if (start_b != target_b) {
           max_ticks = (tempo > 0) ? (int)((90L * (long)division * 1000L) / tempo) : (division / 6);
@@ -1958,11 +2039,94 @@ int n;
           }
         }
         slide_pending = 0;
+        gliss_depart_pending = 0;
+        if (notecount == 0) gliss_prev_semis = curr_semis;
       } else if (notecount > 1 && chord_slide_active) {
         final_bend = chord_slide_start_bend;
+      } else if (gliss_depart_pending && notecount == 0) {
+        int next_idx = find_next_melodic_note(n);
+        gliss_depart_pending = 0;
+        if (next_idx >= 0) {
+          int next_p = pitch[next_idx] + transpose + global_transpose;
+          int nb = bentpitch[next_idx];
+          double next_micro = (nb != 0 && nb != 8192) ? (((double)(nb - 8192) / 8192.0) * 2.0) : 0.0;
+          double next_semis = (double)next_p + next_micro;
+          double diff = next_semis - curr_semis;
+          if (fabs(diff) > 0.01) {
+            if (!gliss_range_explicit && fabs(diff) > (double)range_s) {
+              int need = (int)ceil(fabs(diff));
+              if (need < 12) need = 12;
+              if (need > 48) need = 48;
+              midiPitchBendRange(need);
+              if (channel >= 0 && channel < MAXCHANS) {
+                channel_bend_range[channel] = need;
+                gliss_rpn_sent[channel] = 1;
+              }
+              range_s = need;
+            }
+            {
+              int start_b = (range_s == 2)
+                              ? ((final_bend == 0) ? 8192 : final_bend)
+                              : (8192 + (int)((micro_semis * 8192.0) / (double)range_s));
+              int dest_b = start_b + (int)((diff * 8192.0) / (double)range_s + (diff >= 0 ? 0.5 : -0.5));
+              if (start_b < 0) start_b = 0;
+              if (start_b > 16383) start_b = 16383;
+              if (dest_b < 0) dest_b = 0;
+              if (dest_b > 16383) dest_b = 16383;
+              if (dest_b != start_b) {
+                set_next_Q_gliss(start_b, dest_b, 0, gliss_curve ? gliss_curve : 1, 100, 1);
+                slide_effect_for_note = 11;
+                final_bend = start_b;
+              }
+            }
+          }
+        }
+        gliss_prev_semis = -9999.0; /* destination strikes cleanly without double-gliding */
+      } else if (gliss_portamento > 0.0 && notecount == 0 && gliss_prev_semis > -9000.0) {
+        double diff = gliss_prev_semis - curr_semis;
+        if (fabs(diff) > 0.01) {
+          if (!gliss_range_explicit && fabs(diff) > (double)range_s) {
+            int need = (int)ceil(fabs(diff));
+            if (need < 12) need = 12;
+            if (need > 48) need = 48;
+            midiPitchBendRange(need);
+            if (channel >= 0 && channel < MAXCHANS) {
+              channel_bend_range[channel] = need;
+              gliss_rpn_sent[channel] = 1;
+            }
+            range_s = need;
+          }
+          {
+            int target_b = (range_s == 2)
+                             ? ((final_bend == 0) ? 8192 : final_bend)
+                             : (8192 + (int)((micro_semis * 8192.0) / (double)range_s));
+            int start_b = target_b + (int)((diff * 8192.0) / (double)range_s + (diff >= 0 ? 0.5 : -0.5));
+            int fpct = (int)(gliss_portamento * 100.0 + 0.5);
+            if (fpct < 1) fpct = 1;
+            if (fpct > 100) fpct = 100;
+            if (target_b < 0) target_b = 0;
+            if (target_b > 16383) target_b = 16383;
+            if (start_b < 0) start_b = 0;
+            if (start_b > 16383) start_b = 16383;
+            if (start_b != target_b) {
+              set_next_Q_gliss(start_b, target_b, 0, gliss_curve ? gliss_curve : 1, fpct, 0);
+              slide_effect_for_note = 11;
+              final_bend = start_b;
+            }
+          }
+        }
+        gliss_prev_semis = curr_semis;
+      } else {
+        if (range_s != 2 && final_bend != 0 && final_bend != 8192) {
+          final_bend = 8192 + (int)((micro_semis * 8192.0) / (double)range_s);
+          if (final_bend < 0) final_bend = 0;
+          if (final_bend > 16383) final_bend = 16383;
+        }
+        if (notecount == 0) gliss_prev_semis = curr_semis;
       }
     } else {
       slide_pending = 0;
+      gliss_depart_pending = 0;
     }
     if (channel == 9) noteon_data(pitch[n], final_bend, channel, vel);
     else noteon_data(pitch[n] + transpose + global_transpose, final_bend, channel, vel);
@@ -3004,6 +3168,126 @@ int noteson;
       done = 1;
   }
 
+  /* [TIER2] 2026-12-29: %%GLISS continuous pitch trajectories */
+  else if (strcmp(command, "glisscurve") == 0) {
+      skipspace(&p);
+      if (strncmp(p, "lin", 3) == 0) gliss_curve = 1;
+      else if (strncmp(p, "exp", 3) == 0) gliss_curve = 2;
+      else if (strncmp(p, "log", 3) == 0) gliss_curve = 3;
+      done = 1;
+  }
+  else if (strcmp(command, "glissportamento") == 0) {
+      double f = 0.0;
+      skipspace(&p);
+      sscanf(p, "%lf", &f);
+      if (f < 0.0) f = 0.0;
+      if (f > 1.0) f = 1.0;
+      gliss_portamento = f;
+      done = 1;
+  }
+  else if (strcmp(command, "glissrange") == 0) {
+      int semis;
+      skipspace(&p);
+      semis = readsnump(&p);
+      if (semis < 1) semis = 2;
+      if (semis > 48) semis = 48;
+      gliss_range_explicit = 1;
+      if (channel >= 0 && channel < MAXCHANS) {
+          channel_bend_range[channel] = semis;
+          if (noteson && channel != 9) {
+              midiPitchBendRange(semis);
+              gliss_rpn_sent[channel] = 1;
+          }
+      }
+      done = 1;
+  }
+  else if (strcmp(command, "glissoff") == 0) {
+      gliss_portamento = 0.0;
+      gliss_depart_pending = 0;
+      gliss_prev_semis = -9999.0;
+      done = 1;
+  }
+
+  /* [TIER2] 2026-12-29: %%GROOVE / %%METER sub-beat swing, bar weights & polymetric cycles */
+  else if (strcmp(command, "meterswing") == 0) {
+      double f = 0.0;
+      int g = 0;
+      int got;
+      skipspace(&p);
+      got = sscanf(p, "%lf %d", &f, &g);
+      if (got >= 1) {
+          if (f > 1.0 && f <= 75.0) f = f / 100.0;
+          if (f <= 0.50) groove_swing = 0.0;
+          else {
+              if (f > 0.75) f = 0.75;
+              groove_swing = f;
+          }
+          if (got >= 2 && (g == 4 || g == 8 || g == 16 || g == 32)) {
+              groove_swing_grid = g;
+          }
+      }
+      done = 1;
+  }
+  else if (strcmp(command, "meterweight") == 0) {
+      skipspace(&p);
+      meter_weight_len = 0;
+      while (*p != '\0' && meter_weight_len < METER_MAX_STEPS) {
+          double w = 1.0;
+          if (sscanf(p, "%lf", &w) == 1) {
+              if (w < 0.05) w = 0.05;
+              if (w > 3.0) w = 3.0;
+              meter_weights[meter_weight_len++] = w;
+          }
+          while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+          skipspace(&p);
+      }
+      done = 1;
+  }
+  else if (strcmp(command, "metercycle") == 0) {
+      double vals[METER_MAX_STEPS + 1];
+      int nvals = 0, start_i = 0, k;
+      skipspace(&p);
+      while (*p != '\0' && nvals < METER_MAX_STEPS + 1) {
+          double v = 1.0;
+          if (sscanf(p, "%lf", &v) == 1) {
+              vals[nvals++] = v;
+          }
+          while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+          skipspace(&p);
+      }
+      /* Support both "%%METER cycle N w1..wN" and "%%METER cycle w1..wN" */
+      if (nvals >= 2 && vals[0] >= 2.0 && vals[0] <= (double)METER_MAX_STEPS &&
+          fabs(vals[0] - (double)(int)vals[0]) < 1e-6 && (int)vals[0] == (nvals - 1)) {
+          start_i = 1;
+      }
+      meter_cycle_len = 0;
+      for (k = start_i; k < nvals && meter_cycle_len < METER_MAX_STEPS; k++) {
+          double w = vals[k];
+          if (w < 0.05) w = 0.05;
+          if (w > 3.0) w = 3.0;
+          meter_cycle_weights[meter_cycle_len++] = w;
+      }
+      done = 1;
+  }
+  else if (strcmp(command, "metergrid") == 0) {
+      int g = 8;
+      skipspace(&p);
+      g = readnump(&p);
+      if (g == 4 || g == 8 || g == 16 || g == 32) {
+          meter_cycle_grid = g;
+          groove_swing_grid = g;
+      }
+      done = 1;
+  }
+  else if (strcmp(command, "meteroff") == 0) {
+      groove_swing = 0.0;
+      groove_swing_grid = 8;
+      meter_weight_len = 0;
+      meter_cycle_len = 0;
+      meter_cycle_grid = 8;
+      done = 1;
+  }
+
   if (done == 0) {
     char errmsg[80];
     sprintf(errmsg, "%%%%MIDI command \"%s\" not recognized",command);
@@ -3432,6 +3716,16 @@ static void starttrack(int tracknum)
   dynamics_target_soft = 80;
   spectral_tilt = 0.0; /* [SPECTRAL] 2026-04-02 */
   spectral_cc_count = 0;
+  gliss_curve = 1; /* [TIER2] 2026-12-29 */
+  gliss_portamento = 0.0;
+  gliss_range_explicit = 0;
+  gliss_depart_pending = 0;
+  gliss_prev_semis = -9999.0;
+  groove_swing = 0.0;
+  groove_swing_grid = 8;
+  meter_weight_len = 0;
+  meter_cycle_len = 0;
+  meter_cycle_grid = 8;
 /* make sure meter is reinitialized for every track
  * in case it was changed in the middle of the last track */
   set_meter(header_time_num,header_time_denom);
@@ -3509,6 +3803,7 @@ abc.sourceforge.net/standard/abc2-draft.html
     current_pitchbend[i] = 8192; /* neutral */
     current_program[i] = 0; /* acoustic piano */
     channel_bend_range[i] = 2; /* standard GM +-2 semitones */
+    gliss_rpn_sent[i] = 0;
     }
 }
 
@@ -3920,6 +4215,8 @@ int xtrack;
         note_vel_boost = 0;
         note_dur_mode = 0;
         slide_pending = 0;
+        gliss_depart_pending = 0;
+        gliss_prev_semis = -9999.0;
         in_chord_artic = 0;
         chord_slide_active = 0;
         slide_effect_for_note = 0;
@@ -3929,6 +4226,8 @@ int xtrack;
       inchord = 1;
       in_chord_artic = (note_vel_boost != 0 || note_dur_mode != 0 || slide_pending != 0) ? 1 : 0;
       chord_slide_active = 0;
+      gliss_depart_pending = 0;
+      gliss_prev_semis = -9999.0;
       break;
     case CHORDOFF:
     case CHORDOFFEX:
@@ -4330,6 +4629,9 @@ int xtrack;
        }
        else if (pitch[j] == 14) { /* !slide! */
            slide_pending = 1;
+       }
+       else if (pitch[j] == 15) { /* !gliss! / !glissando! */
+           gliss_depart_pending = 1;
        }
        break;
     

@@ -2740,6 +2740,61 @@ static void event_gravity(char *s)
   if (verbose > 1) printf("event_gravity: %s\n", s);
 }
 
+/* [TIER2] 2026-12-29: %%GLISS continuous pitch trajectories & legato portamento */
+static void event_gliss(char *s)
+{
+  char msg[256];
+  char command[40];
+  char *p;
+
+  p = s;
+  skipspace(&p);
+  readstr(command, &p, 40);
+
+  if (strcmp(command, "curve") != 0 &&
+      strcmp(command, "portamento") != 0 &&
+      strcmp(command, "range") != 0 &&
+      strcmp(command, "off") != 0) {
+    char errmsg[100];
+    snprintf(errmsg, sizeof(errmsg),
+             "%%%%GLISS command \"%s\" not recognized", command);
+    event_warning(errmsg);
+  }
+
+  snprintf(msg, sizeof(msg), "gliss%s%s", command, p);
+  textfeature(DYNAMIC, msg);
+
+  if (verbose > 1) printf("event_gliss: %s\n", s);
+}
+
+/* [TIER2] 2026-12-29: %%GROOVE / %%METER sub-beat swing, subdivision weights & cross-bar accent cycles */
+static void event_meter_groove(const char *pkg, char *s)
+{
+  char msg[256];
+  char command[40];
+  char *p;
+
+  p = s;
+  skipspace(&p);
+  readstr(command, &p, 40);
+
+  if (strcmp(command, "swing") != 0 &&
+      strcmp(command, "weight") != 0 &&
+      strcmp(command, "cycle") != 0 &&
+      strcmp(command, "grid") != 0 &&
+      strcmp(command, "off") != 0) {
+    char errmsg[100];
+    snprintf(errmsg, sizeof(errmsg),
+             "%%%%%s command \"%s\" not recognized", pkg, command);
+    event_warning(errmsg);
+  }
+
+  snprintf(msg, sizeof(msg), "meter%s%s", command, p);
+  textfeature(DYNAMIC, msg);
+
+  if (verbose > 1) printf("event_%s: %s\n", pkg, s);
+}
+
 /* [JA] 2024.04.30 introducing in_I */
 void event_specific(char *package, char *s, int in_I)
 {
@@ -2810,6 +2865,22 @@ void event_specific(char *package, char *s, int in_I)
 
    if (strcmp(package, "GHOSTTRANCE") == 0) {
       event_ghosttrance(s);
+      return;
+      }
+
+/* [TIER2] 2026-12-29 */
+   if (strcmp(package, "GLISS") == 0) {
+      event_gliss(s);
+      return;
+      }
+
+   if (strcmp(package, "GROOVE") == 0) {
+      event_meter_groove("GROOVE", s);
+      return;
+      }
+
+   if (strcmp(package, "METER") == 0) {
+      event_meter_groove("METER", s);
       return;
       }
 
@@ -3025,6 +3096,16 @@ char *package, *s;
 
   if (strcmp(package, "GHOSTTRANCE") == 0) {
     if (verbose > 1) printf("event_specific_in_header: GHOSTTRANCE %s (stored)\n", s);
+    return;
+  }
+
+  if (strcmp(package, "GLISS") == 0) {
+    if (verbose > 1) printf("event_specific_in_header: GLISS %s (stored)\n", s);
+    return;
+  }
+
+  if (strcmp(package, "GROOVE") == 0 || strcmp(package, "METER") == 0) {
+    if (verbose > 1) printf("event_specific_in_header: %s %s (stored)\n", package, s);
     return;
   }
 
@@ -5253,6 +5334,11 @@ if (nofnop == 0) {
 
  if (strcmp(p, "slide") == 0) {
    addfeature(EFFECT, 14, 0, 0);
+   done = 1;
+  };
+
+ if (strcmp(p, "gliss") == 0 || strcmp(p, "glissando") == 0) {
+   addfeature(EFFECT, 15, 0, 0);
    done = 1;
   };
 

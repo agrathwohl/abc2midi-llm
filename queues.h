@@ -22,6 +22,7 @@ extern int div_factor;
 /* routines to handle note queue */
 #ifndef KANDR
 void set_next_Q_slide(int start_bend, int target_bend, int max_ticks);
+void set_next_Q_gliss(int start_bend, int target_bend, int max_ticks, int curve, int frac_pct, int reset_after);
 void addtoQ(int num, int denom, int pitch, int chan, int effect, int d);
 void removefromQ(int i);
 void clearQ(void);
