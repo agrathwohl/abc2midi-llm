@@ -161,12 +161,21 @@ int current_program[MAXCHANS];
 int channel_bend_range[MAXCHANS];
 /* [TIER1] 2026-12-28: per-note/chord articulation & !slide! state */
 static int note_vel_boost = 0;
-static int note_dur_mode = 0;     /* 0=normal, 1=marcato (3/4 gate), 2=tenuto (full gate, no trim) */
+static int note_vel_override = -1; /* !fp! single-note loud attack */
+static int note_dur_mode = 0;      /* 0=normal, 1=marcato (3/4 gate), 2=tenuto (full gate), 3=wedge (1/4 gate) */
 static int slide_pending = 0;
 static int in_chord_artic = 0;
 static int chord_slide_active = 0;
 static int chord_slide_start_bend = 8192;
 static int slide_effect_for_note = 0;
+/* [TIER1.5] 2026-12-29: smooth hairpin crescendo/diminuendo ramp state */
+static int hairpin_dir = 0;
+static int hairpin_step = 0;
+static int hairpin_total = 0;
+static int hairpin_start_loud = 105;
+static int hairpin_start_med = 95;
+static int hairpin_start_soft = 80;
+static int hairpin_delta = 0;
 int  transpose;
 int  global_transpose=0;
 int chordchannels[10]; /* for handling in voice chords and microtones */
@@ -1842,6 +1851,28 @@ static long get_bounded_phase_offset()
   return (long)off;
 }
 
+static int count_hairpin_onsets(int start_idx)
+{
+  int k, cnt = 0, in_c = 0;
+  for (k = start_idx + 1; k < notes && cnt < 48; k++) {
+    int f = feature[k];
+    if (f == VOICE || f == THICK_THIN) break;
+    if (f == EFFECT && (pitch[k] == 18 || pitch[k] == 19)) break;
+    if (f == DYNAMIC && atext[pitch[k]] && strncmp(atext[pitch[k]], "beat ", 5) == 0) break;
+    if (f == CHORDON) { in_c = 1; cnt++; }
+    else if (f == CHORDOFF || f == CHORDOFFEX) { in_c = 0; }
+    else if ((f == NOTE || f == TNOTE) && !in_c) { cnt++; }
+  }
+  return cnt > 0 ? cnt : 1;
+}
+
+static int clamp_vel(int v)
+{
+  if (v < 8) return 8;
+  if (v > 127) return 127;
+  return v;
+}
+
 static int find_next_melodic_note(int idx)
 {
   int k;
@@ -1879,6 +1910,17 @@ int n;
       dynamics_notes_done++;
   }
 
+  /* [TIER1.5] 2026-12-29: advance smooth hairpin crescendo/diminuendo */
+  if (hairpin_dir != 0 && notecount <= 1) {
+      double t;
+      hairpin_step++;
+      t = (hairpin_total > 0) ? ((double)hairpin_step / (double)hairpin_total) : 1.0;
+      if (t > 1.0) t = 1.0;
+      loudnote = clamp_vel(hairpin_start_loud + (int)(hairpin_delta * t + (hairpin_delta >= 0 ? 0.5 : -0.5)));
+      mednote  = clamp_vel(hairpin_start_med  + (int)(hairpin_delta * t + (hairpin_delta >= 0 ? 0.5 : -0.5)));
+      softnote = clamp_vel(hairpin_start_soft + (int)(hairpin_delta * t + (hairpin_delta >= 0 ? 0.5 : -0.5)));
+  }
+
   if (beatmodel != 0)  /* [SS] 2011-08-17 */
      stress_factors (n,   &vel);
   else note_beat(n,&vel);
@@ -1890,7 +1932,10 @@ int n;
   else if (single_velocity_inc != 0)
      vel = apply_velocity_increment_for_one_note (vel);
 
-  /* [TIER1] 2026-12-28: !accent!/!>!, !marcato!, !sfz!, !tenuto! velocity boost */
+  /* [TIER1/1.5]: !fp! override & !accent!/!>!/!marcato!/!sfz!/!tenuto!/!wedge! boost */
+  if (note_vel_override >= 0) {
+    vel = note_vel_override;
+  }
   if (note_vel_boost != 0) {
     vel += note_vel_boost;
     if (vel > 127) vel = 127;
@@ -2627,6 +2672,7 @@ int noteson;
 
   else if (strcmp(command, "beat") == 0) {
     int new_loud, new_med, new_soft;
+    hairpin_dir = 0; /* explicit dynamic cancels any active hairpin */
     skipspace(&p);
     new_loud = readnump(&p);
     skipspace(&p);
@@ -3910,12 +3956,16 @@ int xtrack;
   single_velocity_inc = 0;
   single_velocity = -1;
   note_vel_boost = 0;
+  note_vel_override = -1;
   note_dur_mode = 0;
   slide_pending = 0;
   in_chord_artic = 0;
   chord_slide_active = 0;
   chord_slide_start_bend = 8192;
   slide_effect_for_note = 0;
+  hairpin_dir = 0;
+  hairpin_step = 0;
+  hairpin_total = 0;
 
   bendstate = 8192; /* [SS] 2014-09-10 */
   for (i=0;i<16; i++) benddata[i] = 0;
@@ -4123,9 +4173,12 @@ int xtrack;
               }
               artic_prev_pitch = pitch[j];
             }
-            /* [TIER1] 2026-12-28: !marcato! crisp 3/4 gate */
+            /* [TIER1/1.5]: !marcato! crisp 3/4 gate, !wedge! staccatissimo 1/4 gate */
             if (note_dur_mode == 1 && channel != 9) {
               note_num = note_num * 3;
+              note_denom = note_denom * 4;
+              reduce(&note_num, &note_denom);
+            } else if (note_dur_mode == 3 && channel != 9) {
               note_denom = note_denom * 4;
               reduce(&note_num, &note_denom);
             }
@@ -4170,6 +4223,7 @@ int xtrack;
       slide_effect_for_note = 0;
       if (!inchord || !in_chord_artic) {
         note_vel_boost = 0;
+        note_vel_override = -1;
         note_dur_mode = 0;
         slide_pending = 0;
       }
@@ -4197,6 +4251,7 @@ int xtrack;
         slide_effect_for_note = 0;
         if (!inchord || !in_chord_artic) {
           note_vel_boost = 0;
+          note_vel_override = -1;
           note_dur_mode = 0;
           slide_pending = 0;
         }
@@ -4213,6 +4268,7 @@ int xtrack;
         delay(num[j], denom[j], 0);
         addunits(num[j], denom[j]);
         note_vel_boost = 0;
+        note_vel_override = -1;
         note_dur_mode = 0;
         slide_pending = 0;
         gliss_depart_pending = 0;
@@ -4224,7 +4280,7 @@ int xtrack;
       break;
     case CHORDON:
       inchord = 1;
-      in_chord_artic = (note_vel_boost != 0 || note_dur_mode != 0 || slide_pending != 0) ? 1 : 0;
+      in_chord_artic = (note_vel_boost != 0 || note_vel_override >= 0 || note_dur_mode != 0 || slide_pending != 0) ? 1 : 0;
       chord_slide_active = 0;
       gliss_depart_pending = 0;
       gliss_prev_semis = -9999.0;
@@ -4236,6 +4292,7 @@ int xtrack;
       };
       inchord = 0;
       note_vel_boost = 0;
+      note_vel_override = -1;
       note_dur_mode = 0;
       slide_pending = 0;
       in_chord_artic = 0;
@@ -4632,6 +4689,32 @@ int xtrack;
        }
        else if (pitch[j] == 15) { /* !gliss! / !glissando! */
            gliss_depart_pending = 1;
+       }
+       else if (pitch[j] == 16) { /* !fp! single-note loud hit, then p */
+           note_vel_override = 115;
+       }
+       else if (pitch[j] == 17) { /* !wedge! / !staccatissimo! */
+           note_vel_boost += 10;
+           if (note_vel_boost > 48) note_vel_boost = 48;
+           note_dur_mode = 3;
+       }
+       else if (pitch[j] == 18) { /* hairpin start: !<(! / !>(! */
+           int dir = (num[j] < 0) ? -1 : 1;
+           hairpin_dir = dir;
+           hairpin_step = 0;
+           hairpin_total = count_hairpin_onsets(j);
+           hairpin_start_loud = loudnote;
+           hairpin_start_med = mednote;
+           hairpin_start_soft = softnote;
+           hairpin_delta = dir * 30;
+       }
+       else if (pitch[j] == 19) { /* hairpin end: !<)! / !>)! */
+           if (hairpin_dir != 0) {
+             loudnote = clamp_vel(hairpin_start_loud + hairpin_delta);
+             mednote  = clamp_vel(hairpin_start_med  + hairpin_delta);
+             softnote = clamp_vel(hairpin_start_soft + hairpin_delta);
+             hairpin_dir = 0;
+           }
        }
        break;
     

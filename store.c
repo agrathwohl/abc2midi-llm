@@ -5181,6 +5181,10 @@ char* s;
   done = 0;
 /* add nofnop ... */
 if (nofnop == 0) {
+  if (strcmp(p, "pppp") == 0 || strcmp(p, "ppppp") == 0 || strcmp(p, "pppppp") == 0) {
+    event_specific("MIDI", "beat 20 14 8 1", 0);
+    done = 1;
+  };
   if (strcmp(p, "ppp") == 0) {
     event_specific("MIDI", "beat 30 20 10 1", 0); /* [JA] 2024-04-30 and etc */
     done = 1;
@@ -5213,21 +5217,33 @@ if (nofnop == 0) {
     event_specific("MIDI", "beat 127 125 110 1", 0);
     done = 1;
   };
+  if (strcmp(p, "ffff") == 0 || strcmp(p, "fffff") == 0 || strcmp(p, "ffffff") == 0) {
+    event_specific("MIDI", "beat 127 127 122 1", 0);
+    done = 1;
+  };
+  if (strcmp(p, "fp") == 0) {
+    event_specific("MIDI", "beat 60 50 35 1", 0);
+    addfeature(EFFECT, 16, 0, 0);
+    done = 1;
+  };
 
-  if ((strcmp(p,"crescendo(") == 0) || (strcmp(p,"<(") == 0) || 
-      (strcmp(p,"crescendo)") == 0) || (strcmp(p,"<)") == 0)) {
-          sprintf(midimsg,"beatmod %d",velocitychange);
-          event_specific("MIDI", midimsg, 0); /* [JA] 2024-04-30 */
-          done = 1;
-   }
-
-  if (
-      (strcmp(p,"diminuendo)") == 0) || (strcmp(p,">)") == 0) || 
-      (strcmp(p,"diminuendo(") == 0) || (strcmp(p,">(") == 0)) {
-          sprintf(midimsg,"beatmod -%d",velocitychange);
-          event_specific("MIDI", midimsg, 0);
-          done = 1;
-   }
+  /* [TIER1.5] 2026-12-29: Smooth note-by-note hairpin crescendo / diminuendo */
+  if (strcmp(p, "crescendo(") == 0 || strcmp(p, "<(") == 0 || strcmp(p, "<[") == 0) {
+    addfeature(EFFECT, 18, 1, 0);
+    done = 1;
+  };
+  if (strcmp(p, "crescendo)") == 0 || strcmp(p, "<)") == 0 || strcmp(p, "<]") == 0) {
+    addfeature(EFFECT, 19, 1, 0);
+    done = 1;
+  };
+  if (strcmp(p, "diminuendo(") == 0 || strcmp(p, ">(") == 0 || strcmp(p, ">[") == 0) {
+    addfeature(EFFECT, 18, -1, 0);
+    done = 1;
+  };
+  if (strcmp(p, "diminuendo)") == 0 || strcmp(p, ">)") == 0 || strcmp(p, ">]") == 0) {
+    addfeature(EFFECT, 19, -1, 0);
+    done = 1;
+  };
 
 }; /* end nofnop */
   if (strcmp(p, "drum") == 0) {
@@ -5322,7 +5338,7 @@ if (nofnop == 0) {
    done = 1;
   };
 
- if (strcmp(p, "sfz") == 0 || strcmp(p, "sforzando") == 0) {
+ if (strcmp(p, "sfz") == 0 || strcmp(p, "sforzando") == 0 || strcmp(p, "rfz") == 0 || strcmp(p, "fz") == 0) {
    addfeature(EFFECT, 12, 0, 0);
    done = 1;
   };
@@ -5342,6 +5358,11 @@ if (nofnop == 0) {
    done = 1;
   };
 
+ if (strcmp(p, "wedge") == 0 || strcmp(p, "staccatissimo") == 0) {
+   addfeature(EFFECT, 17, 0, 0);
+   done = 1;
+  };
+
 /* The following instructions were added to avoid numerous
    warnings if they appear in the abc file (in particular the
    files derived from Craig Sapp's kern files using hum2abc).
@@ -5350,10 +5371,6 @@ if (nofnop == 0) {
 */
 
  if (strcmp(s,"mordent") == 0) { /* [SS] 2021-01-24 */
-   done = 1;
-   };
-
- if (strcmp(s,"wedge") == 0) { /* [SS] 2021-01-24 */
    done = 1;
    };
 
